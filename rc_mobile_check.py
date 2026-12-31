@@ -7,6 +7,8 @@ Deploy:   Render web service using the Dockerfile. Set APP_PASSWORD there.
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 
 import streamlit as st
 from selenium import webdriver
@@ -175,6 +177,7 @@ def make_driver():
         options.binary_location = "/usr/bin/chromium"
         service = Service("/usr/bin/chromedriver")
     driver = webdriver.Chrome(options=options, service=service)
+    driver.set_page_load_timeout(60)  # fail with a clear error instead of hanging
     # Skip downloads the script never reads.
     driver.execute_cdp_cmd("Network.enable", {})
     driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": [
@@ -232,8 +235,23 @@ if submitted:
     except WebDriverException as exc:
         status.update(label="Stopped", state="error")
         st.error(f"A step failed ({type(exc).__name__}).")
+        if isinstance(exc, TimeoutException):
+            st.info("The portal may not be responding to this server. Try the connection test below.")
         if driver:
-            st.image(driver.get_screenshot_as_png())
+            try:
+                st.image(driver.get_screenshot_as_png())
+            except Exception:  # a frozen browser can't take a screenshot either
+                st.caption("No screenshot available.")
     finally:
         if driver:
             driver.quit()
+
+st.divider()
+if st.button("Test Vahan connection"):
+    try:
+        with urllib.request.urlopen(URL, timeout=20) as response:
+            st.success(f"Reachable (HTTP {response.status})")
+    except urllib.error.HTTPError as exc:
+        st.warning(f"The server answered, but with HTTP {exc.code}.")
+    except OSError as exc:
+        st.error(f"Not reachable ({exc})")
