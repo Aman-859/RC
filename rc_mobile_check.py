@@ -2,13 +2,11 @@
 
 Install:  pip install streamlit selenium
 Run:      streamlit run rc_mobile_check.py
-Deploy:   Render web service using the Dockerfile. Set APP_PASSWORD there.
+Deploy:   Vercel (Mumbai) using Dockerfile.vercel. Set APP_PASSWORD there.
 """
 import os
 import re
 import time
-import urllib.error
-import urllib.request
 
 import streamlit as st
 from selenium import webdriver
@@ -192,66 +190,83 @@ st.markdown("""<style>
         border-radius:8px; padding:4px 18px; font:700 1.6rem monospace; letter-spacing:3px;}
 .result {border:1px solid #8885; border-radius:12px; padding:24px; text-align:center;}
 .digits {font-size:3rem; font-weight:700; letter-spacing:4px; margin-top:8px;}
+.road {position:relative; height:64px; overflow:hidden; border-bottom:4px dashed #8888;}
+.car {position:absolute; bottom:0; font-size:2.6rem; animation:drive 2.5s linear infinite;}
+.car span {display:inline-block; transform:scaleX(-1);}
+@keyframes drive {from {left:-12%;} to {left:100%;}}
+@media (prefers-reduced-motion: reduce) {.car {animation:none; left:45%;}}
 </style>""", unsafe_allow_html=True)
 
 st.title("Which mobile is linked to my RC?")
 st.write("Enter your vehicle's details to see the last 4 digits that Vahan has on record.")
 
 password = os.environ.get("APP_PASSWORD")
+state = st.session_state
+state.setdefault("busy", False)
+
 with st.form("lookup"):
     left, right = st.columns([3, 2])
     reg_no = left.text_input("Registration number", placeholder="MH01AB1234")
     chassis = right.text_input("Chassis (last 5)", max_chars=5, placeholder="12345")
     entered = st.text_input("App password", type="password") if password else None
-    submitted = st.form_submit_button("Check mobile number", type="primary",
-                                      use_container_width=True)
+    # The callback runs before the page redraws, so the button shows as disabled at once.
+    st.form_submit_button("Fetching..." if state.busy else "Check mobile number",
+                          type="primary", use_container_width=True, disabled=state.busy,
+                          on_click=lambda: state.update(busy=True, outcome=None))
 
-if submitted:
-    reg_no = re.sub(r"[^A-Za-z0-9]", "", reg_no).upper()
-    chassis = chassis.strip().upper()
-    if password and entered != password:
-        st.error("Wrong app password.")
-        st.stop()
-    if not reg_no or len(chassis) != 5 or not chassis.isalnum():
-        st.error("Enter the registration number and exactly 5 chassis characters.")
-        st.stop()
 
+def fetch(reg_no, chassis):
+    """Run one lookup and return what should be shown afterwards."""
+    car = st.empty()
+    car.markdown('<div class="road"><div class="car"><span>🚗</span></div></div>',
+                 unsafe_allow_html=True)
+    status = st.status("Driving to Vahan to fetch your result", expanded=True)
     driver = None
-    status = st.status("Checking with Vahan, this can take a minute", expanded=True)
     try:
         started = time.time()
         driver = make_driver()
         last4 = run(driver, reg_no, chassis, status)
         if last4:
-            status.update(label=f"Done in {time.time() - started:.0f} seconds",
-                          state="complete", expanded=False)
-            st.markdown(f"""<div class="result"><div class="plate">{reg_no}</div>
-<p>Chassis ending {chassis}<br>Linked mobile number</p>
-<div class="digits">••••••{last4}</div></div>""", unsafe_allow_html=True)
-        else:
-            status.update(label="Number not found on the page", state="error")
-            st.warning("The screenshot shows the last page reached.")
-            st.image(driver.get_screenshot_as_png())
+            return {"last4": last4, "reg_no": reg_no, "chassis": chassis,
+                    "seconds": time.time() - started}
+        return {"error": "Number not found. The screenshot shows the last page reached.",
+                "shot": driver.get_screenshot_as_png()}
     except WebDriverException as exc:
-        status.update(label="Stopped", state="error")
-        st.error(f"A step failed ({type(exc).__name__}).")
-        if isinstance(exc, TimeoutException):
-            st.info("The portal may not be responding to this server. Try the connection test below.")
+        shot = None
         if driver:
             try:
-                st.image(driver.get_screenshot_as_png())
-            except Exception:  # a frozen browser can't take a screenshot either
-                st.caption("No screenshot available.")
+                shot = driver.get_screenshot_as_png()
+            except Exception:  # a frozen browser can't take a screenshot
+                pass
+        return {"error": f"A step failed ({type(exc).__name__}). Please try again.",
+                "shot": shot}
     finally:
+        car.empty()
         if driver:
             driver.quit()
 
-st.divider()
-if st.button("Test Vahan connection"):
+
+if state.busy:
+    reg_no = re.sub(r"[^A-Za-z0-9]", "", reg_no).upper()
+    chassis = chassis.strip().upper()
     try:
-        with urllib.request.urlopen(URL, timeout=20) as response:
-            st.success(f"Reachable (HTTP {response.status})")
-    except urllib.error.HTTPError as exc:
-        st.warning(f"The server answered, but with HTTP {exc.code}.")
-    except OSError as exc:
-        st.error(f"Not reachable ({exc})")
+        if password and entered != password:
+            state.outcome = {"error": "Wrong app password."}
+        elif not reg_no or len(chassis) != 5 or not chassis.isalnum():
+            state.outcome = {"error": "Enter the registration number and exactly 5 chassis characters."}
+        else:
+            state.outcome = fetch(reg_no, chassis)
+    finally:
+        state.busy = False
+    st.rerun()  # redraw with the button enabled again
+
+outcome = state.get("outcome")
+if outcome and "last4" in outcome:
+    st.success(f"Done in {outcome['seconds']:.0f} seconds")
+    st.markdown(f"""<div class="result"><div class="plate">{outcome['reg_no']}</div>
+<p>Chassis ending {outcome['chassis']}<br>Linked mobile number</p>
+<div class="digits">••••••{outcome['last4']}</div></div>""", unsafe_allow_html=True)
+elif outcome:
+    st.error(outcome["error"])
+    if outcome.get("shot"):
+        st.image(outcome["shot"])
